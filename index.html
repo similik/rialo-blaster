@@ -1,0 +1,400 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>RIALO Blaster — Mini Web Shooter</title>
+<style>
+  :root{
+    --bg:#0b0d17;
+    --panel: rgba(255,255,255,0.06);
+    --ria:#5eead4; /* teal */
+    --accent:#a78bfa; /* purple */
+    --good:#4ade80; /* green */
+    --bad:#fb7185; /* red */
+    --txt:#e5e7eb;
+  }
+  html,body{height:100%;}
+  body{
+    margin:0; background:radial-gradient(1200px 600px at 50% -10%, #1b1f32 0%, var(--bg) 60%);
+    color:var(--txt); font: 15px/1.4 system-ui, -apple-system, Segoe UI, Roboto, Ubuntu, Cantarell, Noto Sans, Helvetica, Arial, "Apple Color Emoji","Segoe UI Emoji";
+    display:grid; place-items:center;
+  }
+  .wrap{width:min(980px, 100vw); padding:14px;}
+  .hud{
+    display:flex; align-items:center; justify-content:space-between; gap:12px; margin:8px 0 10px; flex-wrap:wrap
+  }
+  .brand{
+    display:flex; align-items:center; gap:10px; font-weight:700; letter-spacing:1px
+  }
+  .badge{
+    display:inline-grid; place-items:center; width:34px; height:34px; border-radius:10px; background:linear-gradient(135deg, var(--ria), var(--accent)); color:#091015; font-weight:900;
+    box-shadow:0 6px 18px rgba(167,139,250,.35);
+  }
+  .pill{background:var(--panel); border:1px solid rgba(255,255,255,.08); padding:8px 10px; border-radius:12px; display:flex; gap:14px}
+  .pill b{font-weight:700}
+  .controls{opacity:.9}
+  canvas{width:100%; height:auto; border-radius:16px; background:linear-gradient(180deg,#0f1222,#0a0c17 70%);
+    box-shadow: 0 20px 60px rgba(0,0,0,.45), inset 0 0 60px rgba(94,234,212,.08);
+  }
+  .btn{
+    background:linear-gradient(135deg,var(--ria),var(--accent)); color:#0b0d17; border:none; padding:10px 14px; border-radius:12px; font-weight:800; cursor:pointer;
+    box-shadow:0 12px 28px rgba(94,234,212,.25);
+  }
+  .btn.ghost{background:var(--panel); color:var(--txt); box-shadow:none; border:1px solid rgba(255,255,255,.08)}
+  .row{display:flex; gap:10px; align-items:center}
+  .note{opacity:.75}
+  @media (max-width:640px){ body{padding:8px} .pill{gap:10px} }
+
+  /* on-screen controls */
+  .mobile{
+    position:relative; margin-top:10px; display:none; user-select:none;
+  }
+  .stick{position:absolute; bottom:18px; left:10px; width:120px; height:120px; border-radius:999px; background:var(--panel); border:1px solid rgba(255,255,255,.08)}
+  .stick::after{content:""; position:absolute; inset:36px; border-radius:999px; background:rgba(255,255,255,.08)}
+  .act{position:absolute; right:10px; bottom:18px; display:flex; gap:10px}
+  .act button{width:64px; height:64px; border-radius:999px}
+  @media (pointer:coarse){ .mobile{display:block} }
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="hud">
+      <div class="brand"><span class="badge">R</span> RIALO Blaster</div>
+      <div class="pill"><div>Score: <b id="score">0</b></div><div>High: <b id="hi">0</b></div><div>Level: <b id="lv">1</b></div><div>Lives: <b id="life">3</b></div></div>
+      <div class="row">
+        <button id="btnToggle" class="btn">Mulai</button>
+        <button id="btnMute" class="btn ghost" title="M">🔊</button>
+      </div>
+    </div>
+
+    <canvas id="game" width="960" height="540" aria-label="RIALO Blaster game canvas"></canvas>
+    <div class="note">▶️ Kontrol: A/D atau ◀▶ untuk gerak, SPACE/Tap untuk tembak, P jeda. Hancurkan token berbahaya, ambil power‑up, hindari jebakan "rug pull"!</div>
+
+    <!-- Mobile controls -->
+    <div class="mobile">
+      <div id="stick" class="stick" aria-hidden="true"></div>
+      <div class="act">
+        <button id="shootBtn" class="btn" aria-label="Tembak">🔥</button>
+        <button id="pauseBtn" class="btn ghost" aria-label="Jeda">⏸</button>
+      </div>
+    </div>
+  </div>
+
+<script>
+(function(){
+  const c = document.getElementById('game');
+  const x = c.getContext('2d');
+  const W = c.width, H = c.height;
+
+  // --- Game State ---
+  let running = false, paused = false;
+  let score = 0, level = 1, lives = 3, hi = +localStorage.getItem('rialo_hi')||0;
+  let last = 0, acc = 0;
+
+  const player = {x:W/2, y:H-60, w:56, h:18, vx:0, speed:420, cd:0, fireRate:0.28, rapidTimer:0, shield:0};
+  const bullets = [], enemies = [], particles = [], drops = [];
+
+  const KEYS = {left:false, right:false, shoot:false};
+
+  // --- Audio: tiny WebAudio synth (no external files) ---
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  const ctx = new AudioCtx();
+  let muted = false;
+  function beep(type=0, dur=.09, freq=440, vol=.15){
+    if(muted) return; if(ctx.state==='suspended') ctx.resume();
+    const o = ctx.createOscillator(); const g = ctx.createGain();
+    o.type = ['square','sawtooth','triangle'][type%3];
+    o.frequency.value = freq;
+    g.gain.value = vol; g.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime+dur);
+    o.connect(g).connect(ctx.destination); o.start(); o.stop(ctx.currentTime+dur);
+  }
+
+  // --- Utils ---
+  const RND = (a,b)=>Math.random()*(b-a)+a;
+  const CLAMP = (v,a,b)=>Math.max(a,Math.min(b,v));
+  function coll(a,b){return Math.abs(a.x-b.x) < (a.w+b.w)/2 && Math.abs(a.y-b.y) < (a.h+b.h)/2}
+
+  // --- Spawning ---
+  const enemyTypes = [
+    {key:'BTC', hp:2, speed:[70,120], score:30, color:'#F7931A'},
+    {key:'ETH', hp:3, speed:[60,100], score:50, color:'#627EEA'},
+    {key:'R',   hp:4, speed:[55,85],  score:80, color:'#5eead4'} // RIALO
+  ];
+
+  function spawnWave(){
+    const n = 4 + level; // enemies per wave
+    for(let i=0;i<n;i++){
+      const t = enemyTypes[Math.floor(RND(0, enemyTypes.length))];
+      enemies.push({
+        type:t, x:RND(40, W-40), y:-RND(40,260), w:40, h:40,
+        vy:RND(t.speed[0], t.speed[1])*(1+level*0.03), hp:t.hp + Math.floor(level/5)
+      });
+    }
+  }
+
+  function drop(x,y){
+    const r = Math.random();
+    if(r < 0.18) drops.push({kind:'rapid', x, y, w:22, h:22, vy:90});
+    else if(r < 0.30) drops.push({kind:'shield', x, y, w:22, h:22, vy:90});
+    else if(r < 0.37) drops.push({kind:'rug', x, y, w:24, h:24, vy:110}); // bad
+  }
+
+  // --- Render helpers ---
+  function bg(){
+    // starfield
+    x.clearRect(0,0,W,H);
+    const grad = x.createLinearGradient(0,0,0,H);
+    grad.addColorStop(0,'#0f1427'); grad.addColorStop(1,'#0a0c17');
+    x.fillStyle = grad; x.fillRect(0,0,W,H);
+    x.save(); x.globalAlpha=.3; x.fillStyle='#7dd3fc';
+    for(let i=0;i<50;i++){ x.fillRect((i*97%W), (i*i*37%H), 2,2); }
+    x.restore();
+
+    // faint RIALO watermark
+    x.save(); x.globalAlpha=.04; x.fillStyle='#5eead4'; x.font='900 160px system-ui,Segoe UI';
+    x.fillText('RIALO', 40, H-40);
+    x.restore();
+  }
+
+  function drawPlayer(){
+    x.save();
+    x.translate(player.x, player.y);
+    // ship body
+    x.fillStyle = '#a78bfa';
+    x.beginPath(); x.roundRect(-player.w/2, -player.h/2, player.w, player.h, 8); x.fill();
+    // canopy
+    x.fillStyle = '#5eead4'; x.fillRect(-10, -player.h/2-8, 20, 10);
+    // glow
+    x.shadowBlur = 20; x.shadowColor = '#5eead4';
+    x.fillStyle = '#5eead4'; x.fillRect(-3, player.h/2-2, 6, 10);
+    if(player.shield>0){
+      x.globalAlpha = .35; x.strokeStyle = '#5eead4'; x.lineWidth = 4;
+      x.beginPath(); x.arc(0,0,34,0,Math.PI*2); x.stroke();
+    }
+    x.restore();
+  }
+
+  function drawEnemy(e){
+    x.save(); x.translate(e.x, e.y);
+    // token disk
+    const col = e.type.color;
+    const r = 20; const grd = x.createRadialGradient(0,-4,6,0,0,r);
+    grd.addColorStop(0,'#fff'); grd.addColorStop(1,col);
+    x.fillStyle = grd; x.beginPath(); x.arc(0,0,r,0,Math.PI*2); x.fill();
+    // label
+    x.fillStyle = '#0b0d17'; x.font='bold 12px system-ui'; x.textAlign='center'; x.textBaseline='middle';
+    x.fillText(e.type.key,0,0);
+    x.restore();
+  }
+
+  function drawDrop(d){
+    x.save(); x.translate(d.x,d.y);
+    if(d.kind==='rapid'){
+      x.fillStyle = '#4ade80'; x.beginPath(); x.arc(0,0,10,0,Math.PI*2); x.fill();
+      x.fillStyle='#0b0d17'; x.font='bold 10px system-ui'; x.textAlign='center'; x.textBaseline='middle'; x.fillText('⚡',0,1);
+    } else if(d.kind==='shield'){
+      x.fillStyle = '#60a5fa'; x.beginPath(); x.arc(0,0,10,0,Math.PI*2); x.fill();
+      x.strokeStyle='#0b0d17'; x.lineWidth=2; x.beginPath(); x.arc(0,0,7,0,Math.PI*2); x.stroke();
+    } else {
+      // rug pull trap
+      x.fillStyle = '#fb7185'; x.beginPath(); x.moveTo(-10,-10); x.lineTo(10,-10); x.lineTo(6,10); x.lineTo(-6,10); x.closePath(); x.fill();
+      x.fillStyle='#0b0d17'; x.font='bold 10px system-ui'; x.textAlign='center'; x.fillText('-100',0,12);
+    }
+    x.restore();
+  }
+
+  function puff(px,py,col){
+    for(let i=0;i<12;i++) particles.push({x:px,y:py, vx:RND(-90,90), vy:RND(-140,0), a:1, r:RND(2,4), col});
+  }
+  function drawParticles(dt){
+    for(let i=particles.length-1;i>=0;i--){
+      const p = particles[i]; p.x+=p.vx*dt; p.y+=p.vy*dt; p.vy+=180*dt; p.a-=1.4*dt; if(p.a<=0){particles.splice(i,1); continue;}
+      x.globalAlpha=p.a; x.fillStyle=p.col; x.fillRect(p.x, p.y, p.r, p.r); x.globalAlpha=1;
+    }
+  }
+
+  // --- Loop ---
+  function update(dt){
+    if(!running || paused) return;
+    // player move
+    const dir = (KEYS.left?-1:0) + (KEYS.right?1:0);
+    player.vx = dir * player.speed;
+    player.x = CLAMP(player.x + player.vx*dt, player.w/2+8, W-player.w/2-8);
+
+    // cooldowns
+    player.cd -= dt; if(player.rapidTimer>0) player.rapidTimer -= dt; if(player.shield>0) player.shield -= dt;
+
+    // auto-fire when held
+    if(KEYS.shoot) tryShoot();
+
+    // bullets
+    for(let i=bullets.length-1;i>=0;i--){
+      const b = bullets[i]; b.y += b.vy*dt; if(b.y<-30) bullets.splice(i,1);
+    }
+
+    // enemies
+    for(let i=enemies.length-1;i>=0;i--){
+      const e = enemies[i]; e.y += e.vy*dt;
+      if(e.y>H+30){ enemies.splice(i,1); loseLife(); continue; }
+    }
+
+    // collisions bullet vs enemy
+    for(let i=enemies.length-1;i>=0;i--){
+      const e = enemies[i];
+      for(let j=bullets.length-1;j>=0;j--){
+        const b = bullets[j];
+        if(Math.abs(b.x-e.x)<22 && Math.abs(b.y-e.y)<22){
+          bullets.splice(j,1); e.hp--; puff(b.x,b.y,e.type.color); beep(2, .05, 880);
+          if(e.hp<=0){
+            enemies.splice(i,1); score+= e.type.score; updateHUD(); drop(e.x,e.y); puff(e.x,e.y,'#fff'); beep(1, .08, 220);
+          }
+          break;
+        }
+      }
+    }
+
+    // drops
+    for(let i=drops.length-1;i>=0;i--){
+      const d = drops[i]; d.y += d.vy*dt;
+      if(d.y>H+40){ drops.splice(i,1); continue; }
+      if(Math.abs(d.x-player.x)<(player.w/2+12) && Math.abs(d.y-player.y)<26){
+        if(d.kind==='rapid'){ player.rapidTimer = 6; beep(0,.1,1100); }
+        else if(d.kind==='shield'){ player.shield = 8; beep(2,.12,600); }
+        else { score = Math.max(0, score-100); beep(0,.12,120); puff(player.x,player.y,'#fb7185'); }
+        drops.splice(i,1); updateHUD();
+      }
+    }
+
+    // spawn pacing
+    if(enemies.length<2+Math.floor(level/2)) spawnWave();
+
+    // level up slowly by score
+    const target = 200*level;
+    if(score >= target){ level++; beep(1,.12,330); updateHUD(); }
+  }
+
+  function render(){
+    bg();
+    // bullets
+    x.fillStyle = '#e5e7eb';
+    bullets.forEach(b=>{ x.fillRect(b.x-2,b.y-10,4,12); });
+    // enemies
+    enemies.forEach(drawEnemy);
+    // drops
+    drops.forEach(drawDrop);
+    // player
+    drawPlayer();
+    // particles
+    drawParticles(0); // rendering-only alpha already applied in update
+
+    // overlays
+    if(!running){ drawCenterCard('RIALO Blaster', 'Tekan Mulai (atau Space)'); }
+    else if(paused){ drawCenterCard('Jeda', 'Tekan P untuk lanjut'); }
+    if(player.rapidTimer>0) banner('⚡ Rapid Fire');
+    if(player.shield>0) banner('🛡️ Shield');
+  }
+
+  function drawCenterCard(title, sub){
+    x.save(); x.globalAlpha=.9; x.fillStyle='rgba(0,0,0,.6)'; x.fillRect(W/2-220,H/2-80,440,160); x.restore();
+    x.strokeStyle='rgba(255,255,255,.15)'; x.strokeRect(W/2-220,H/2-80,440,160);
+    x.fillStyle='#e5e7eb'; x.font='900 40px system-ui'; x.textAlign='center'; x.fillText(title, W/2, H/2-10);
+    x.font='600 16px system-ui'; x.globalAlpha=.8; x.fillText(sub, W/2, H/2+28); x.globalAlpha=1;
+  }
+
+  function banner(text){
+    x.save(); x.globalAlpha=.85; x.fillStyle='rgba(0,0,0,.5)'; x.fillRect(W/2-90, 14, 180, 30); x.restore();
+    x.strokeStyle='rgba(255,255,255,.15)'; x.strokeRect(W/2-90,14,180,30);
+    x.fillStyle='#e5e7eb'; x.font='700 14px system-ui'; x.textAlign='center'; x.fillText(text, W/2, 33);
+  }
+
+  function tryShoot(){
+    const rate = player.rapidTimer>0 ? player.fireRate*0.35 : player.fireRate;
+    if(player.cd>0) return; player.cd = rate;
+    bullets.push({x:player.x, y:player.y-20, vy:-560});
+    beep(0,.06, player.rapidTimer>0?1200:900, .12);
+  }
+
+  function loseLife(){
+    if(player.shield>0){ player.shield = 0; beep(2,.1,200); return; }
+    lives--; puff(player.x,player.y,'#fb7185'); beep(1,.15,140);
+    if(lives<=0){ gameOver(); } else { updateHUD(); }
+  }
+
+  function gameOver(){
+    running=false; paused=false; 
+    hi = Math.max(hi, score); localStorage.setItem('rialo_hi', hi);
+    updateHUD();
+    // Reset state
+    enemies.length=0; bullets.length=0; drops.length=0; particles.length=0;
+    player.x=W/2; player.y=H-60; player.cd=0; player.rapidTimer=0; player.shield=0;
+  }
+
+  function start(){
+    score=0; level=1; lives=3; running=true; paused=false; enemies.length=0; bullets.length=0; drops.length=0; particles.length=0; updateHUD(); spawnWave();
+  }
+
+  function updateHUD(){
+    document.getElementById('score').textContent = score;
+    document.getElementById('lv').textContent = level;
+    document.getElementById('life').textContent = lives;
+    document.getElementById('hi').textContent = hi = Math.max(hi, score);
+  }
+
+  // --- Input ---
+  addEventListener('keydown', e=>{
+    if(e.repeat) return;
+    if(e.code==='ArrowLeft' || e.code==='KeyA') KEYS.left=true;
+    if(e.code==='ArrowRight' || e.code==='KeyD') KEYS.right=true;
+    if(e.code==='Space'){ KEYS.shoot=true; if(!running) start(); e.preventDefault(); }
+    if(e.code==='KeyP'){ paused=!paused; }
+  });
+  addEventListener('keyup', e=>{
+    if(e.code==='ArrowLeft' || e.code==='KeyA') KEYS.left=false;
+    if(e.code==='ArrowRight' || e.code==='KeyD') KEYS.right=false;
+    if(e.code==='Space') KEYS.shoot=false;
+  });
+
+  // Buttons
+  document.getElementById('btnToggle').onclick = ()=>{ if(!running) start(); else paused=!paused; };
+  document.getElementById('btnMute').onclick = (ev)=>{ muted=!muted; ev.target.textContent = muted? '🔇' : '🔊'; };
+
+  // Mobile: virtual stick + buttons
+  const stick = document.getElementById('stick');
+  const shootBtn = document.getElementById('shootBtn');
+  const pauseBtn = document.getElementById('pauseBtn');
+  let touching=false;
+  function onMove(cx){
+    // map stick x to left/right
+    const rect = stick.getBoundingClientRect();
+    const center = rect.left + rect.width/2;
+    const delta = (cx - center) / (rect.width/2); // -1..1
+    KEYS.left = delta < -0.15; KEYS.right = delta > 0.15;
+  }
+  function clearLR(){ KEYS.left=false; KEYS.right=false; }
+  ['touchstart','pointerdown'].forEach(t=>{
+    stick.addEventListener(t, e=>{ touching=true; onMove(e.clientX || (e.touches&&e.touches[0].clientX)); });
+  });
+  ['touchmove','pointermove'].forEach(t=>{
+    stick.addEventListener(t, e=>{ if(!touching) return; onMove(e.clientX || (e.touches&&e.touches[0].clientX)); });
+  });
+  ['touchend','pointerup','pointercancel'].forEach(t=>{
+    stick.addEventListener(t, ()=>{ touching=false; clearLR(); });
+  });
+  shootBtn.addEventListener('click', ()=>{ if(!running) start(); KEYS.shoot=true; setTimeout(()=>KEYS.shoot=false, 60); });
+  pauseBtn.addEventListener('click', ()=>{ if(running) paused=!paused; });
+
+  // --- Main RAF ---
+  function frame(ts){
+    const dt = Math.min(0.033, (ts - last) / 1000 || 0); last = ts; acc += dt;
+    while(acc > 0){ update(Math.min(acc, 0.016)); acc -= 0.016; }
+    render(); requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+
+  // First paint HUD
+  updateHUD();
+})();
+</script>
+</body>
+</html>
